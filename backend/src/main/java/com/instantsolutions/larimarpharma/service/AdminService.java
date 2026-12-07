@@ -42,6 +42,7 @@ public class AdminService {
                 .employeeCode(zsm.getEmployeeCode())
                 .id(zsm.getId())
                 .phone(zsm.getPhone())
+              .isPortalLocked(zsm.getIsPortalLocked())
                 .build();
     }
 

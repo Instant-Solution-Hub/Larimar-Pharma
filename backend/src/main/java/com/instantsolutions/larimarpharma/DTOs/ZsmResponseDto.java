@@ -18,4 +18,5 @@ public class ZsmResponseDto {
 
     private String employeeCode;
     private String department;
+    private boolean isPortalLocked;
 }

@@ -24,6 +24,10 @@ public class Admin extends BaseUser {
     private String department;
     private String adminLevel; // Junior, Senior, Lead
 
+    @Column(nullable = false)
+    @Builder.Default
+    private Boolean isPortalLocked = false;
+
 
 
 //    // Doctor programs updated by this admin
