@@ -31,7 +31,7 @@ public class PortalLockStatus {
 
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
-    private UserType userType; // MANAGER or FIELD_EXECUTIVE
+    private UserType userType; // MANAGER or FIELD_EXECUTIVE or ZSM
 
     @Column(nullable = false)
     private LocalDate lockedDate;

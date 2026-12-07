@@ -248,6 +248,7 @@ public class PortalLockService {
     }
 
     private void lockZSMPortal(Admin zsm, LocalDate date) {
+        System.out.println("LOCK ZSM FUNCTION");
         boolean alreadyLocked = portalLockStatusRepository
                 .existsByZsmAndLockedDateAndIsLocked(zsm, date, true);
 
@@ -255,6 +256,8 @@ public class PortalLockService {
             log.debug("ZSM {} already locked for date {}", zsm.getId(), date);
             return;
         }
+
+        zsm.setIsPortalLocked(true);
 
         PortalLockStatus lockStatus = PortalLockStatus.builder()
                 .zsm(zsm)
@@ -267,6 +270,7 @@ public class PortalLockService {
                 .build();
 
         portalLockStatusRepository.save(lockStatus);
+        adminRepository.save(zsm);
         log.info("Locked portal for ZSM {} on date {}", zsm.getId(), date);
     }
 
@@ -277,6 +281,8 @@ public class PortalLockService {
 
         lockStatus.setIsLocked(false);
         lockStatus.setIsUnlocked(true);
+        zsm.setIsPortalLocked(false);
+        adminRepository.save(zsm);
         portalLockStatusRepository.save(lockStatus);
 
         log.info("Unlocked portal for ZSM {} on date {}", zsm.getId(), date);
