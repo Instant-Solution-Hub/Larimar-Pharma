@@ -114,6 +114,23 @@ public class ManagerVisit {
     @Column(updatable = false)
     private LocalDateTime createdAt;
 
+    /* ===== Audit / Location ===== */
+
+    @Column(name = "latitude")
+    private String latitude;
+
+    @Column(name = "longitude")
+    private String longitude;
+
+    @Column(name = "photo_proof", columnDefinition = "LONGTEXT")
+    private String photoProof;        // base64 payload
+
+    @Column(name = "photo_proof_url")
+    private String photoProofUrl;     // stored file URL
+
+    @Column(name = "location_method")
+    private String locationMethod;    // "gps" or "photo"
+
     @PrePersist
     void onCreate() {
         createdAt = LocalDateTime.now();
