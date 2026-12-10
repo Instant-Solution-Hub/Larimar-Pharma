@@ -8,9 +8,11 @@ import com.instantsolutions.larimarpharma.utils.GeoUtil;
 import jakarta.persistence.EntityNotFoundException;
 import jakarta.persistence.criteria.Predicate;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -36,6 +38,9 @@ public class ManagerVisitService {
     private final ProductRepository productRepository;
     private final ManagerFieldExecutiveRequestRepository managerFeRequestRepository;
     private final AdminRepository adminRepository;
+
+    @Autowired
+    private FileStorageService fileStorageService;
 
     @Transactional
     public void assignManagerToVisit(AssignManagerVisitRequest request) {
@@ -149,26 +154,87 @@ public class ManagerVisitService {
                 .orElseThrow(() -> new EntityNotFoundException("Visit not found"));
 
         Doctor doctor = visit.getOriginalVisit().getDoctor();
-        visit.setVisitDate(LocalDate.now());
-        visit.setJoinedAt(LocalDateTime.now());
+        LocalDate today = LocalDate.now();
 
-        //  Update visit fields
+        // ── SAME-DAY RULE ──────────────────────────────────────────
+        // Manager can only mark the visit on the scheduled visit date
+        // (mirrors FE behaviour in VisitService.markVisit)
+        if (visit.getVisitDate() != null && !visit.getVisitDate().equals(today)) {
+            throw new IllegalStateException(
+                    "Visit can only be marked on its scheduled date: " + visit.getVisitDate()
+            );
+        }
+
+        // ── LOCATION VALIDATION (only for DOCTOR visits, non-MISSED) ──
+        if (visit.getVisitType() == Visit.VisitType.DOCTOR
+                && dto.getStatus() != Visit.VisitStatus.MISSED) {
+
+            if ("gps".equals(dto.getLocationMethod())) {
+                if (dto.getLatitude() == null || dto.getLongitude() == null) {
+                    throw new IllegalArgumentException(
+                            "GPS location data is required for GPS-based verification");
+                }
+
+                // Save doctor location if missing, else validate distance
+                if (doctor.getLatitude() == null || doctor.getLongitude() == null) {
+                    doctor.setLatitude(dto.getLatitude());
+                    doctor.setLongitude(dto.getLongitude());
+                    doctorRepository.save(doctor);
+                } else {
+                    double distance = GeoUtil.distanceInMeters(
+                            Double.parseDouble(doctor.getLatitude()),
+                            Double.parseDouble(doctor.getLongitude()),
+                            Double.parseDouble(dto.getLatitude()),
+                            Double.parseDouble(dto.getLongitude())
+                    );
+                    if (distance > 100) {
+                        throw new IllegalStateException(
+                                "You are not within 100 meters of the doctor location");
+                    }
+                }
+
+                visit.setLatitude(dto.getLatitude());
+                visit.setLongitude(dto.getLongitude());
+
+            } else if ("photo".equals(dto.getLocationMethod())) {
+                if (dto.getPhotoProof() == null || dto.getPhotoProof().isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Photo proof is required for photo-based verification");
+                }
+                if (!isValidPhotoFormat(dto.getPhotoProof())) {
+                    throw new IllegalArgumentException(
+                            "Invalid photo format. Please provide a valid JPEG/PNG image");
+                }
+                visit.setPhotoProof(dto.getPhotoProof());
+                String photoUrl = savePhotoToStorage(
+                        dto.getPhotoProof(), "manager-visit-proofs", dto.getVisitId());
+                visit.setPhotoProofUrl(photoUrl);
+
+            } else {
+                throw new IllegalArgumentException(
+                        "Please provide either GPS location or photo proof to mark the visit");
+            }
+        }
+
+        // ── Rest of the existing logic ─────────────────────────────
+        visit.setVisitDate(today);
+        visit.setJoinedAt(LocalDateTime.now());
         visit.setStatus(dto.getStatus());
         visit.setManagerNotes(dto.getNotes());
         visit.setActivitiesPerformed(dto.getActivitiesPerformed());
-        // Handle multiple detailed products
+        visit.setLocationMethod(dto.getLocationMethod());
+
         if (dto.getDetailedProductIds() != null && !dto.getDetailedProductIds().isEmpty()) {
             List<Product> products = productRepository.findAllById(dto.getDetailedProductIds());
-
             if (products.size() != dto.getDetailedProductIds().size()) {
                 throw new EntityNotFoundException("One or more detailed products not found");
             }
-
             visit.getDetailedProducts().clear();
             visit.getDetailedProducts().addAll(products);
         } else {
             visit.getDetailedProducts().clear();
         }
+
         ManagerVisit savedVisit = managerVisitRepository.save(visit);
         return mapToDto(savedVisit);
     }
@@ -181,62 +247,99 @@ public class ManagerVisitService {
 
         // Only MISSED visits can be re-marked
         if (visit.getStatus() != Visit.VisitStatus.MISSED) {
-            throw new IllegalStateException(
-                    "Only missed visits can be re-marked"
-            );
+            throw new IllegalStateException("Only missed visits can be re-marked");
         }
 
         // Re-marking allowed only to COMPLETED
         if (dto.getStatus() != Visit.VisitStatus.COMPLETED) {
-            throw new IllegalStateException(
-                    "Re-marked visit must be completed"
-            );
+            throw new IllegalStateException("Re-marked visit must be completed");
         }
-
 
         Doctor doctor = visit.getOriginalVisit().getDoctor();
         LocalDate visitDate = visit.getVisitDate();
 
-        boolean alreadyCompleted =
-                managerVisitRepository
-                        .existsByManagerIdAndDoctorIdAndVisitDateAndStatusAndIdNot(
-                                visit.getManager().getId(),
-                                doctor.getId(),
-                                visitDate,
-                                Visit.VisitStatus.COMPLETED,
-                                visit.getId()
-                        );
-
-            if (alreadyCompleted) {
-                throw new IllegalStateException(
-                        "Doctor already has a completed visit for this day"
+        // Prevent duplicate completed visit for same doctor/day
+        boolean alreadyCompleted = managerVisitRepository
+                .existsByManagerIdAndDoctorIdAndVisitDateAndStatusAndIdNot(
+                        visit.getManager().getId(),
+                        doctor.getId(),
+                        visitDate,
+                        Visit.VisitStatus.COMPLETED,
+                        visit.getId()
                 );
+        if (alreadyCompleted) {
+            throw new IllegalStateException(
+                    "Doctor already has a completed visit for this day");
+        }
+
+        // ── LOCATION VALIDATION (same as markVisit) ────────────────
+        if (visit.getVisitType() == Visit.VisitType.DOCTOR) {
+            if ("gps".equals(dto.getLocationMethod())) {
+                if (dto.getLatitude() == null || dto.getLongitude() == null) {
+                    throw new IllegalArgumentException(
+                            "GPS location data is required for GPS-based verification");
+                }
+                if (doctor.getLatitude() != null && doctor.getLongitude() != null) {
+                    double distance = GeoUtil.distanceInMeters(
+                            Double.parseDouble(doctor.getLatitude()),
+                            Double.parseDouble(doctor.getLongitude()),
+                            Double.parseDouble(dto.getLatitude()),
+                            Double.parseDouble(dto.getLongitude())
+                    );
+                    if (distance > 100) {
+                        throw new IllegalStateException(
+                                "You are not within 100 meters of the doctor location");
+                    }
+                } else {
+                    doctor.setLatitude(dto.getLatitude());
+                    doctor.setLongitude(dto.getLongitude());
+                    doctorRepository.save(doctor);
+                }
+                visit.setLatitude(dto.getLatitude());
+                visit.setLongitude(dto.getLongitude());
+
+            } else if ("photo".equals(dto.getLocationMethod())) {
+                if (dto.getPhotoProof() == null || dto.getPhotoProof().isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "Photo proof is required for photo-based verification");
+                }
+                if (!isValidPhotoFormat(dto.getPhotoProof())) {
+                    throw new IllegalArgumentException(
+                            "Invalid photo format. Please provide a valid JPEG/PNG image");
+                }
+                visit.setPhotoProof(dto.getPhotoProof());
+                String photoUrl = savePhotoToStorage(
+                        dto.getPhotoProof(), "manager-visit-proofs", dto.getVisitId());
+                visit.setPhotoProofUrl(photoUrl);
+
+            } else {
+                throw new IllegalArgumentException(
+                        "Please provide either GPS location or photo proof to remark the visit");
             }
+        }
 
-
-        // Update visit (same fields as markVisit)
+        // Update fields
         visit.setStatus(Visit.VisitStatus.COMPLETED);
         visit.setVisitDate(LocalDate.now());
         visit.setJoinedAt(LocalDateTime.now());
         visit.setManagerNotes(dto.getNotes());
         visit.setActivitiesPerformed(dto.getActivitiesPerformed());
-        // Handle multiple detailed products
+        visit.setLocationMethod(dto.getLocationMethod());
+
         if (dto.getDetailedProductIds() != null && !dto.getDetailedProductIds().isEmpty()) {
             List<Product> products = productRepository.findAllById(dto.getDetailedProductIds());
-
             if (products.size() != dto.getDetailedProductIds().size()) {
                 throw new EntityNotFoundException("One or more detailed products not found");
             }
-
             visit.getDetailedProducts().clear();
             visit.getDetailedProducts().addAll(products);
         } else {
             visit.getDetailedProducts().clear();
         }
+
         ManagerVisit savedVisit = managerVisitRepository.save(visit);
         return mapToDto(savedVisit);
     }
-
 
     public ManagerVisitDto mapToDto(ManagerVisit visit) {
         return ManagerVisitDto.builder()
@@ -256,8 +359,8 @@ public class ManagerVisitService {
     public List<TodayScheduledVisitDto> getTodaysVisits(Long feId) {
         LocalDate today = LocalDate.now();
 
-        LocalDateTime start = today.minusDays(2).atStartOfDay();   // Feb 17 00:00
-        LocalDateTime end   = today.plusDays(1).atStartOfDay();    // Feb 20 00:00
+        LocalDateTime start = today.atStartOfDay();
+        LocalDateTime end = today.plusDays(1).atStartOfDay();
 
         List<ManagerVisit> visits = managerVisitRepository.findTodaysVisitsByManager(
                 start,
@@ -273,9 +376,9 @@ public class ManagerVisitService {
     public List<TodayScheduledVisitDto> getTodaysAndMissedVisits(Long feId) {
         LocalDate today = LocalDate.now();
 
-        LocalDateTime start = today.minusDays(2).atStartOfDay();   // Feb 17 00:00
-        LocalDateTime end   = today.plusDays(1).atStartOfDay();
-        LocalDateTime monthStart = today.withDayOfMonth(1).atStartOfDay();// Feb 20 00:00
+        LocalDateTime start = today.atStartOfDay();
+        LocalDateTime end = today.plusDays(1).atStartOfDay();
+        LocalDateTime monthStart = today.withDayOfMonth(1).atStartOfDay();
 
         List<ManagerVisit> visits = managerVisitRepository.findTodaysAndMissedVisitsByManager(
                 start,
@@ -452,6 +555,35 @@ public class ManagerVisitService {
                 .longitude(d.getLongitude())
                 .active(d.isActive())
                 .build();
+    }
+
+    private boolean isValidPhotoFormat(String photoProof) {
+        if (photoProof == null || photoProof.isEmpty()) return false;
+        return photoProof.startsWith("data:image/jpeg;base64,")
+                || photoProof.startsWith("data:image/jpg;base64,")
+                || photoProof.startsWith("data:image/png;base64,");
+    }
+
+    private String savePhotoToStorage(String base64Photo, String folder, Long visitId) {
+        try {
+            String base64Data = base64Photo;
+            String fileExtension = "jpg";
+
+            if (base64Photo.contains(",")) {
+                String[] parts = base64Photo.split(",");
+                String mimeType = parts[0];
+                base64Data = parts[1];
+                if (mimeType.contains("jpeg") || mimeType.contains("jpg")) fileExtension = "jpg";
+                else if (mimeType.contains("png")) fileExtension = "png";
+            }
+
+            byte[] imageBytes = java.util.Base64.getDecoder().decode(base64Data);
+            MultipartFile multipartFile =
+                    new Base64MultipartFile(imageBytes, visitId + "_manager_photo." + fileExtension);
+            return fileStorageService.storeFile(multipartFile, folder);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to save manager photo proof", e);
+        }
     }
 
 
